@@ -143,9 +143,13 @@ jobs:
           # output, so the artifact is a versioned tarball of the source
           # tree. The SAME artifact is consumed by Test, Deploy-Staging,
           # Deploy-Production and Verify - nothing is rebuilt downstream.
+          # Write the tarball outside `.` first so GNU tar does not exit 1 with
+          # ".: file changed as we read it" when creating the archive inside the
+          # directory it is scanning.
           tar --exclude='./node_modules' --exclude='./.git' \
               --exclude='./app-build-*.tar.gz' \
-              -czf "app-build-${{ github.sha }}.tar.gz" .
+              -czf "/tmp/app-build-${{ github.sha }}.tar.gz" .
+          mv "/tmp/app-build-${{ github.sha }}.tar.gz" "app-build-${{ github.sha }}.tar.gz"
           ls -lh "app-build-${{ github.sha }}.tar.gz"
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
