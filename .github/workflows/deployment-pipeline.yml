@@ -1,0 +1,432 @@
+# Safe Deployment Pipeline — Lesson 3.4
+#
+# Corrected replacement for the broken .github/workflows/deployment.yml.
+# The broken workflow deployed to production FIRST and only then ran lint
+# and tests (deploy -> lint -> test), triggered on every branch, swallowed
+# its own smoke-test failures, and kept no artifact to roll back to.
+# See ANALYSIS.md for the full finding-by-finding breakdown.
+#
+# Design: seven gated stages chained with `needs`. A stage starts only when
+# every gate before it has passed; a failed gate stops the pipeline and
+# nothing downstream runs.
+#
+#   1 Source -> 2 Build -> 3 Test -----+
+#                           4 Security --+-> 5 Deploy-Staging
+#                           4b CodeQL ---+        |
+#                                                 v
+#                              6 Deploy-Production (approval gate, main only)
+#                                                 |
+#                                                 v
+#                                            7 Verify -> 8 Rollback (on verify failure)
+#   Notify runs at the end if any stage failed.
+#
+# Tailoring notes for THIS repository (orion-api):
+#   * No package-lock.json is committed, so installs use `npm ci` when a
+#     lockfile exists and fall back to `npm install` with a notice until
+#     one is committed. `npm audit` also requires a lockfile and is
+#     skipped with a notice while none exists.
+#   * package.json has a lint script but the repo ships no ESLint config,
+#     so the lint step checks for a config and skips with a notice rather
+#     than failing on a tool that cannot run.
+#   * package.json has a test script (jest) and a real test suite, so the
+#     Test stage enforces "all tests pass". The repo configures no
+#     coverage tooling or threshold, so coverage is collected and
+#     reported but NOT gated at 80% — the gate is added only when the
+#     repo adopts a coverage configuration.
+#   * There is no real hosting target available to CI (scripts/deploy.sh
+#     needs GCP credentials and a registry), so deploy steps are clearly
+#     labelled simulations built around the versioned artifact — the same
+#     convention as the broken pipeline's own echo-based deploy. The
+#     Verify stage, however, is real: it starts the shipped artifact and
+#     runs the repo's own scripts/healthcheck.sh against it.
+
+name: Safe Deployment Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - fix/pipeline
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deployment-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '20'
+
+jobs:
+  # ---------------------------------------------------------- 1. SOURCE
+  source:
+    name: 1 - Source (checkout and validate ref)
+    runs-on: ubuntu-latest
+    outputs:
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+    steps:
+      - name: Traceability - run header
+        run: |
+          echo "Pipeline run : ${{ github.run_id }} (attempt ${{ github.run_attempt }})"
+          echo "Event        : ${{ github.event_name }}"
+          echo "Commit SHA   : ${{ github.sha }}"
+          echo "Branch       : ${{ github.ref_name }}"
+          echo "Actor        : ${{ github.actor }}"
+          echo "Started (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      - name: Validate ref (deployable branches only)
+        run: |
+          if [[ "${{ github.event_name }}" == "push" && \
+                "${{ github.ref }}" != "refs/heads/main" && \
+                "${{ github.ref }}" != "refs/heads/fix/pipeline" ]]; then
+            echo "::error::Ref ${{ github.ref }} is not allowed to deploy."
+            exit 1
+          fi
+          echo "Ref ${{ github.ref }} accepted for event ${{ github.event_name }}."
+      - name: Checkout (clean checkout of the exact commit)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Record commit metadata
+        id: meta
+        run: echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------- 2. BUILD
+  build:
+    name: 2 - Build (install, lint, build, package artifact)
+    runs-on: ubuntu-latest
+    needs: source
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          # No `cache: npm` here: setup-node caching requires a lockfile,
+          # and this repo does not commit one yet.
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install dependencies (npm ci when a lockfile exists)
+        run: |
+          if [ -f package-lock.json ]; then
+            echo "Lockfile found - installing reproducibly with npm ci."
+            npm ci
+          else
+            echo "::notice::No package-lock.json is committed in this repo, so npm ci cannot be used. Falling back to npm install - commit a lockfile to make installs reproducible."
+            npm install
+          fi
+      - name: Lint (skipped with notice if ESLint is not configured)
+        run: |
+          if ! node -e "const s = require('./package.json').scripts || {}; process.exit(s.lint ? 0 : 1)"; then
+            echo "::notice::No lint script defined in package.json - lint gate skipped."
+            exit 0
+          fi
+          config_found=""
+          for f in .eslintrc .eslintrc.js .eslintrc.cjs .eslintrc.json .eslintrc.yml .eslintrc.yaml eslint.config.js eslint.config.mjs eslint.config.cjs; do
+            if [ -e "$f" ]; then config_found="$f"; break; fi
+          done
+          if [ -z "$config_found" ] && node -e "process.exit(require('./package.json').eslintConfig ? 0 : 1)"; then
+            config_found="package.json (eslintConfig key)"
+          fi
+          if [ -n "$config_found" ]; then
+            echo "ESLint configuration found ($config_found) - running lint."
+            npm run lint
+          else
+            echo "::notice::package.json defines a lint script but this repo ships no ESLint configuration file, so ESLint cannot run. Skipping the lint gate (correctly skipped) - add an .eslintrc to enable it."
+          fi
+      - name: Build
+        run: npm run build
+      - name: Package build artifact (versioned by commit SHA)
+        run: |
+          # This app runs from source (node src/index.js) and has no dist/
+          # output, so the artifact is a versioned tarball of the source
+          # tree. The SAME artifact is consumed by Test, Deploy-Staging,
+          # Deploy-Production and Verify - nothing is rebuilt downstream.
+          # Write the tarball outside `.` first so GNU tar does not exit 1 with
+          # ".: file changed as we read it" when creating the archive inside the
+          # directory it is scanning.
+          tar --exclude='./node_modules' --exclude='./.git' \
+              --exclude='./app-build-*.tar.gz' \
+              -czf "/tmp/app-build-${{ github.sha }}.tar.gz" .
+          mv "/tmp/app-build-${{ github.sha }}.tar.gz" "app-build-${{ github.sha }}.tar.gz"
+          ls -lh "app-build-${{ github.sha }}.tar.gz"
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-build-${{ github.sha }}
+          path: app-build-${{ github.sha }}.tar.gz
+          retention-days: 30
+      - name: Stage status
+        run: echo "BUILD OK for ${{ github.sha }} at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+  # ---------------------------------------------------------- 3. TEST
+  test:
+    name: 3 - Test (unit + integration tests, coverage reported)
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install dependencies (npm ci when a lockfile exists)
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            echo "::notice::No package-lock.json committed - falling back to npm install."
+            npm install
+          fi
+      - name: Download the exact build artifact under test
+        uses: actions/download-artifact@v4
+        with:
+          name: app-build-${{ github.sha }}
+      - name: Show artifact identity
+        run: |
+          # The tests below run against the same commit this artifact was
+          # packaged from; the checksum ties the test run to the artifact
+          # that will be deployed.
+          sha256sum "app-build-${{ github.sha }}.tar.gz"
+          tar -tzf "app-build-${{ github.sha }}.tar.gz" | head -20
+      - name: Run test suite (all tests must pass)
+        env:
+          # src/index.js calls app.listen() on import; PORT=0 gives each
+          # Jest worker an ephemeral port instead of fighting over :3000.
+          PORT: '0'
+        run: |
+          # Coverage is collected and reported, but no 80% threshold is
+          # enforced: this repo configures no coverage tooling or
+          # coverageThreshold. Add one to package.json to turn the report
+          # into a gate.
+          npm test -- --coverage --coverageReporters=text
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ github.sha }}
+          path: coverage/
+          retention-days: 30
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------- 4. SECURITY
+  security:
+    name: 4 - Security (dependency audit, secret scan)
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history so the secret scan covers all commits
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Dependency audit (requires a lockfile)
+        run: |
+          if [ ! -f package-lock.json ]; then
+            echo "::notice::npm audit requires a package-lock.json, which this repo does not commit yet. Audit skipped (correctly skipped) - commit a lockfile to enable the dependency gate."
+            exit 0
+          fi
+          echo "Auditing production dependencies (gate: no high or critical)..."
+          npm audit --omit=dev --audit-level=high
+          echo "Full audit report (informational):"
+          npm audit || true
+      - name: Secret scanning (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ---------------------------------------------------------- 4b. SAST (CodeQL)
+  codeql:
+    name: 4b - SAST (CodeQL)
+    runs-on: ubuntu-latest
+    needs: source
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@v3
+
+  # ---------------------------------------------------------- 5. DEPLOY-STAGING
+  deploy-staging:
+    name: 5 - Deploy to Staging (simulated)
+    runs-on: ubuntu-latest
+    needs: [test, security, codeql]
+    environment:
+      name: staging
+    steps:
+      - name: Download verified build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: app-build-${{ github.sha }}
+      - name: Unpack artifact
+        run: |
+          mkdir -p release
+          tar -xzf "app-build-${{ github.sha }}.tar.gz" -C release
+          echo "Artifact version: $(node -p "require('./release/package.json').version")"
+          echo "Artifact commit : ${{ github.sha }}"
+      - name: Deploy to staging (simulation)
+        run: |
+          # SIMULATION: scripts/deploy.sh builds/pushes a Docker image and
+          # calls `gcloud run services update`, which needs real GCP
+          # credentials and a registry that CI does not have. The deploy
+          # is therefore simulated around the verified artifact, exactly
+          # as the broken pipeline's own deploy step only echoed/simulated
+          # its target. In a real environment this step runs:
+          #   REGISTRY=<registry> IMAGE_TAG=${{ github.sha }} bash release/scripts/deploy.sh
+          echo "[deploy] SIMULATED staging deploy of app-build-${{ github.sha }}.tar.gz"
+          echo "[deploy] Target environment: staging"
+          echo "[deploy] Finished (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      - name: Stage status
+        run: echo "STAGING OK for ${{ github.sha }} at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+  # ---------------------------------------------------------- 6. DEPLOY-PRODUCTION
+  deploy-production:
+    name: 6 - Deploy to Production (approval gate, simulated deploy)
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    # Production deploys only ever happen from main, on a push. On pull
+    # requests and on the fix/pipeline branch this job is correctly
+    # skipped - those runs prove the pipeline up to staging/verify.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment:
+      name: production # required reviewers are configured in repo Settings > Environments
+    steps:
+      - name: Download verified build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: app-build-${{ github.sha }}
+      - name: Preserve current live release as the rollback target
+        run: |
+          # In a real environment this records the currently deployed
+          # artifact/tag (e.g. the previous app-build-<SHA> artifact and
+          # its image tag) so the Rollback job can restore it. The
+          # previous release's identity is what scripts/rollback.sh
+          # consumes as its <previous-image-tag> argument.
+          echo "Preserving current live release as rollback target..."
+          echo "New release candidate: app-build-${{ github.sha }}.tar.gz"
+      - name: Deploy to production (simulation)
+        run: |
+          # SIMULATION: see the staging step - scripts/deploy.sh requires
+          # real GCP credentials. The version logged here is read from
+          # package.json by the staging stage; the broken workflow echoed
+          # an $APP_VERSION variable that was never defined.
+          echo "[deploy] SIMULATED production deploy of app-build-${{ github.sha }}.tar.gz"
+          echo "[deploy] Commit: ${{ github.sha }}  Run: ${{ github.run_id }}"
+          echo "[deploy] Finished (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      - name: Stage status
+        run: echo "PRODUCTION DEPLOYED (simulated) for ${{ github.sha }} at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+  # ---------------------------------------------------------- 7. VERIFY
+  verify:
+    name: 7 - Verify (real health check of the shipped artifact)
+    runs-on: ubuntu-latest
+    needs: [deploy-staging, deploy-production]
+    # Runs when staging succeeded and production either succeeded or was
+    # correctly skipped (pull requests / feature branch) - but never when
+    # production failed or was cancelled.
+    if: "${{ !cancelled() && needs.deploy-staging.result == 'success' && (needs.deploy-production.result == 'success' || needs.deploy-production.result == 'skipped') }}"
+    steps:
+      - name: Checkout (for scripts/healthcheck.sh)
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Download verified build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: app-build-${{ github.sha }}
+      - name: Unpack and install the artifact
+        run: |
+          mkdir -p release
+          tar -xzf "app-build-${{ github.sha }}.tar.gz" -C release
+          cd release
+          if [ -f package-lock.json ]; then
+            npm ci --omit=dev
+          else
+            npm install --omit=dev
+          fi
+      - name: Start the shipped artifact
+        working-directory: release
+        env:
+          PORT: '3000'
+        run: |
+          nohup node src/index.js > ../server.log 2>&1 &
+          echo $! > ../server.pid
+          echo "Started Orion API (PID $(cat ../server.pid)), waiting for /health..."
+          for i in $(seq 1 15); do
+            if curl -sf http://localhost:3000/health > /dev/null; then
+              echo "Service is up after ${i} attempt(s)."
+              break
+            fi
+            if [ "$i" -eq 15 ]; then
+              echo "::error::Service did not become healthy in time."
+              cat ../server.log
+              exit 1
+            fi
+            sleep 2
+          done
+      - name: Health check (repo's own script - a failure here fails the job)
+        run: bash scripts/healthcheck.sh http://localhost:3000
+      - name: Stop the service
+        if: always()
+        run: |
+          if [ -f server.pid ]; then kill "$(cat server.pid)" || true; fi
+          echo "--- server log ---"
+          cat server.log || true
+      - name: Verification summary (traceability)
+        run: |
+          echo "VERIFIED: artifact app-build-${{ github.sha }}.tar.gz answers /health with HTTP 200"
+          echo "Finished (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+  # ---------------------------------------------------------- 8. ROLLBACK
+  rollback:
+    name: 8 - Rollback (restore previous known-good release)
+    runs-on: ubuntu-latest
+    needs: [deploy-production, verify]
+    # Wakes only when the Verify job - specifically Verify, not an earlier
+    # gate - has failed: a failed test or audit means nothing new was
+    # deployed, so there is nothing to roll back. Deliberately NOT behind
+    # the production approval environment: an automatic recovery must not
+    # wait for a human while production is down.
+    if: failure() && needs.verify.result == 'failure'
+    steps:
+      - name: Roll back production (simulation)
+        run: |
+          # SIMULATION: a real rollback redeploys the preserved previous
+          # artifact / image tag with the repo's own script:
+          #   REGISTRY=<registry> bash scripts/rollback.sh <previous-image-tag>
+          # scripts/rollback.sh needs GCP credentials, so the restore is
+          # simulated here; the trigger, ordering and traceability are real.
+          echo "[rollback] Verify FAILED for ${{ github.sha }} - rolling back production."
+          echo "[rollback] Restoring previous known-good release (preserved by the Deploy-Production stage)."
+          echo "[rollback] Finished (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      - name: Post-rollback health check (plan)
+        run: echo "[rollback] Post-rollback verification re-runs scripts/healthcheck.sh against production until HTTP 200."
+
+  # ---------------------------------------------------------- NOTIFY
+  notify:
+    name: Notify on failure
+    runs-on: ubuntu-latest
+    needs: [source, build, test, security, codeql, deploy-staging, deploy-production, verify]
+    if: failure()
+    steps:
+      - name: Failure notification
+        run: |
+          echo "::error::Safe Deployment Pipeline FAILED for commit ${{ github.sha }} on ${{ github.ref_name }}"
+          echo "Run details: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          # In a real environment this step also posts to Slack/email via
+          # a webhook secret:
+          # curl -X POST -H 'Content-type: application/json' \
+          #   --data "{\"text\":\"Deployment pipeline failed for ${{ github.sha }}\"}" \
+          #   "${{ secrets.SLACK_WEBHOOK_URL }}"
